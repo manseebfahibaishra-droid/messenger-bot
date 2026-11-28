@@ -3,7 +3,7 @@ Messenger text-browsing bot (free tools only).
 
 Needs 2 environment variables:  VERIFY_TOKEN, PAGE_TOKEN
 Optional:                       GEMINI_API_KEY (turns on the AI), GEMINI_MODEL, GEMINI_SEARCH (1/0),
-                                GEMINI_RPM, DEFAULT_CITY (default Sylhet), DEFAULT_TZ (default Asia/Dhaka),
+                                GEMINI_RPM, TAVILY_API_KEY (better web search), DEFAULT_CITY (default Sylhet), DEFAULT_TZ (default Asia/Dhaka),
                                 GRAPH_VERSION (default v23.0)
 
 Run with a SINGLE gunicorn worker (the default) because duplicate-message
@@ -32,6 +32,7 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_SEARCH = os.environ.get("GEMINI_SEARCH", "1") == "1"   # let Gemini use Google Search for fresh info
 GEMINI_RPM = int(os.environ.get("GEMINI_RPM", "10"))          # stay under the free per-minute limit
+TAVILY_KEY = os.environ.get("TAVILY_API_KEY", "")             # optional: free key from tavily.com
 
 HEADERS = {"User-Agent": "MyWebHelperBot/2.0 (personal use)"}
 CHUNK = 1800        # Messenger limit is ~2000 characters per message
@@ -48,6 +49,7 @@ HELP = (
     "define serendipity\n"
     "wiki: TCP congestion control\n"
     "fetch: https://example.com\n"
+    "search: how does 5G work   (then: open 1)\n"
     "gemini: what is banana?\n"
     "or just type a fact, like: tallest building in the world\n\n"
     "Long answers: reply 'more' to get the next part.\n"
@@ -84,12 +86,16 @@ FORMAT = (
     "8) Read a web page\n"
     "   fetch: <link>\n"
     "   e.g. fetch: https://example.com\n\n"
-    "9) Ask the AI (advice, how-to, anything)\n"
+    "9) Web search\n"
+    "   search: <question>\n"
+    "   e.g. search: how does 5G work\n"
+    "   then reply:  open 1  to read result 1\n\n"
+    "10) Ask the AI (advice, how-to, anything)\n"
     "   gemini: <question>\n"
     "   e.g. gemini: what is banana?\n"
     "   e.g. gemini: how to learn python fast\n"
     "   Type: clear   to make the AI forget the chat\n\n"
-    "10) Long answer? Reply: more\n\n"
+    "11) Long answer? Reply: more\n\n"
     "Tip: everything above is free and instant. Use gemini: only when the others can't answer."
 )
 
@@ -169,8 +175,33 @@ def get_json(url, **kw):
     return r.json()
 
 
+def err_short(e):
+    """Short, readable reason for a failed web call (shown to the user so we can debug)."""
+    resp = getattr(e, "response", None)
+    if resp is not None:
+        return f"HTTP {resp.status_code}"
+    return f"{type(e).__name__} {str(e)[:60]}".strip()
+
+
+CITIES = {  # built in, so common places work even if the geocoder is rate-limited
+    "dhaka": ("Dhaka", 23.8103, 90.4125), "sylhet": ("Sylhet", 24.8949, 91.8687),
+    "chittagong": ("Chattogram", 22.3569, 91.7832), "chattogram": ("Chattogram", 22.3569, 91.7832),
+    "khulna": ("Khulna", 22.8456, 89.5403), "rajshahi": ("Rajshahi", 24.3745, 88.6042),
+    "barisal": ("Barishal", 22.7010, 90.3535), "barishal": ("Barishal", 22.7010, 90.3535),
+    "rangpur": ("Rangpur", 25.7439, 89.2752), "mymensingh": ("Mymensingh", 24.7471, 90.4203),
+    "cox's bazar": ("Cox's Bazar", 21.4272, 92.0058), "coxs bazar": ("Cox's Bazar", 21.4272, 92.0058),
+    "cox bazar": ("Cox's Bazar", 21.4272, 92.0058), "comilla": ("Cumilla", 23.4607, 91.1809),
+    "cumilla": ("Cumilla", 23.4607, 91.1809), "gazipur": ("Gazipur", 23.9999, 90.4203),
+    "narayanganj": ("Narayanganj", 23.6238, 90.5000),
+}
+
+
 def geocode(name):
     name = name.split(",")[0].strip()
+    c = CITIES.get(name.lower())
+    if c:
+        return {"name": c[0], "country": "Bangladesh", "latitude": c[1],
+                "longitude": c[2], "timezone": "Asia/Dhaka"}
     data = get_json("https://geocoding-api.open-meteo.com/v1/search",
                     params={"name": name, "count": 1, "language": "en"})
     res = data.get("results")
@@ -203,11 +234,7 @@ WMO = {
 }
 
 
-def weather(place):
-    place = place or DEFAULT_CITY
-    g = geocode(place)
-    if not g:
-        return f"I couldn't find a place called '{place}'. Try the city name only."
+def weather_openmeteo(g):
     d = get_json("https://api.open-meteo.com/v1/forecast", params={
         "latitude": g["latitude"], "longitude": g["longitude"],
         "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m",
@@ -225,6 +252,45 @@ def weather(place):
         out.append(f"{label}: {dl['temperature_2m_min'][i]} to {dl['temperature_2m_max'][i]}°C, "
                    f"{WMO.get(dl['weather_code'][i], 'Unknown')}, rain chance {rain}%")
     return "\n".join(out)
+
+
+def weather_wttr(place):
+    j = get_json(f"https://wttr.in/{quote(place)}", params={"format": "j1"})
+    c = j["current_condition"][0]
+    area = (j.get("nearest_area") or [{}])[0]
+    name = ((area.get("areaName") or [{}])[0].get("value")) or place
+    country = ((area.get("country") or [{}])[0].get("value")) or ""
+    out = [f"Weather in {name}" + (f", {country}" if country else ""),
+           f"Now: {c['temp_C']}°C (feels {c['FeelsLikeC']}°C), {c['weatherDesc'][0]['value']}",
+           f"Humidity {c['humidity']}%, wind {c['windspeedKmph']} km/h", ""]
+    for d in j.get("weather", [])[:3]:
+        hours = d.get("hourly", [])
+        rain = max((int(h.get("chanceofrain", 0)) for h in hours), default=0)
+        desc = hours[4]["weatherDesc"][0]["value"] if len(hours) > 4 else ""
+        label = datetime.fromisoformat(d["date"]).strftime("%a %d %b")
+        out.append(f"{label}: {d['mintempC']} to {d['maxtempC']}°C, {desc}, rain chance {rain}%")
+    return "\n".join(out)
+
+
+def weather(place):
+    place = place or DEFAULT_CITY
+    errors, g = [], None
+    try:
+        g = geocode(place)
+    except Exception as e:
+        errors.append(f"geocoder: {err_short(e)}")
+    if g:
+        try:
+            return weather_openmeteo(g)
+        except Exception as e:
+            errors.append(f"open-meteo: {err_short(e)}")
+    try:
+        return weather_wttr(g["name"] if g else place)
+    except Exception as e:
+        errors.append(f"wttr.in: {err_short(e)}")
+    if not errors[:-1] and g is None:
+        return f"I couldn't find a place called '{place}'. Try the city name only."
+    return "Weather is unavailable right now. Details: " + "; ".join(errors)
 
 # --------------------------------------------------------------------- time
 
@@ -326,17 +392,50 @@ def try_math(low):
 
 # --------------------------------------------------------------- dictionary
 
-def define(word):
+def define_wiktionary(word):
+    r = requests.get("https://en.wiktionary.org/api/rest_v1/page/definition/"
+                     + quote(word.lower(), safe=""), headers=HEADERS, timeout=15)
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    data = r.json()
+    entries = data.get("en") or next(iter(data.values()), [])
+    lines = [word]
+    for e in entries[:3]:
+        defs = e.get("definitions", [])
+        if not defs:
+            continue
+        text = BeautifulSoup(defs[0].get("definition", ""), "html.parser").get_text(" ", strip=True)
+        if text:
+            lines.append(f"({e.get('partOfSpeech', '').lower()}) {text}")
+    return "\n".join(lines) if len(lines) > 1 else None
+
+
+def define_dictapi(word):
     r = requests.get(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(word)}",
                      headers=HEADERS, timeout=15)
     if r.status_code == 404:
-        return f"No definition found for '{word}'."
+        return None
     r.raise_for_status()
     entry = r.json()[0]
     lines = [entry.get("word", word)]
     for m in entry.get("meanings", [])[:3]:
         lines.append(f"({m.get('partOfSpeech', '')}) {m['definitions'][0]['definition']}")
     return "\n".join(lines)
+
+
+def define(word):
+    errors = []
+    for name, fn in (("wiktionary", define_wiktionary), ("dictionaryapi", define_dictapi)):
+        try:
+            res = fn(word)
+            if res:
+                return res
+        except Exception as e:
+            errors.append(f"{name}: {err_short(e)}")
+    if len(errors) == 2:
+        return "The dictionary is unavailable right now. Details: " + "; ".join(errors)
+    return f"No definition found for '{word}'."
 
 # ---------------------------------------------------------------- wikipedia
 
@@ -386,6 +485,18 @@ def is_safe_url(url):
     return True
 
 
+def jina_fallback(url):
+    """Free reader service for pages that block us or need JavaScript (about 20 uses/min)."""
+    try:
+        r = requests.get("https://r.jina.ai/" + url, headers=HEADERS, timeout=30)
+        r.raise_for_status()
+        t = r.text.strip()
+        return t[:12000] if len(t) > 100 else None
+    except Exception as e:
+        print("jina fallback failed:", err_short(e), flush=True)
+        return None
+
+
 def page_to_text(url):
     url = url.strip()
     if not re.match(r"^https?://", url, re.I):
@@ -394,7 +505,8 @@ def page_to_text(url):
         return "That link isn't allowed or couldn't be found."
     r = requests.get(url, headers=HEADERS, timeout=15)
     if r.status_code in (401, 403, 429):
-        return f"That site blocked me (error {r.status_code}). Try another site."
+        return (jina_fallback(url)
+                or f"That site blocked me (error {r.status_code}). Try another site.")
     if r.status_code >= 400:
         return f"The site returned error {r.status_code}."
     ctype = r.headers.get("content-type", "").lower()
@@ -408,10 +520,72 @@ def page_to_text(url):
     main = soup.find("article") or soup.find("main") or soup.body or soup
     lines = [" ".join(ln.split()) for ln in main.get_text("\n").splitlines()]
     body = "\n".join(ln for ln in lines if len(ln) > 1)[:12000]
-    if len(body) < 50:
-        return ("I couldn't extract readable text. This site probably needs "
-                "JavaScript. Try another site.")
+    if len(body) < 200:
+        return (jina_fallback(url)
+                or "I couldn't extract readable text. This site probably needs JavaScript.")
     return f"{title}\n\n{body}"
+
+# --------------------------------------------------------------- web search
+
+RESULTS = {}                  # psid -> urls of the last search, for "open 1"
+RESULTS_LOCK = threading.Lock()
+
+
+def search_tavily(query):
+    r = requests.post("https://api.tavily.com/search",
+                      headers={"Authorization": f"Bearer {TAVILY_KEY}"},
+                      json={"query": query, "max_results": 5, "include_answer": True,
+                            "search_depth": "basic"}, timeout=30)
+    r.raise_for_status()
+    d = r.json()
+    items = [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")}
+             for x in d.get("results", [])]
+    return (d.get("answer") or "").strip(), items
+
+
+def search_ddg(query):
+    from ddgs import DDGS
+    res = DDGS().text(query, max_results=5)
+    return "", [{"title": x.get("title", ""), "url": x.get("href", ""), "snippet": x.get("body", "")}
+                for x in res]
+
+
+def web_search(query, psid=None):
+    answer, items, errors = "", [], []
+    if TAVILY_KEY:
+        try:
+            answer, items = search_tavily(query)
+        except Exception as e:
+            errors.append(f"tavily: {err_short(e)}")
+    if not items:
+        try:
+            answer, items = search_ddg(query)
+        except Exception as e:
+            errors.append(f"duckduckgo: {err_short(e)}")
+    if not items:
+        return "Search failed. " + ("; ".join(errors) if errors else "No results found.")
+    with RESULTS_LOCK:
+        if len(RESULTS) > 200:
+            RESULTS.pop(next(iter(RESULTS)))
+        RESULTS[psid] = [i["url"] for i in items]
+    parts = [f"Search: {query}"]
+    if answer:
+        parts.append(answer)
+    for n, i in enumerate(items[:5], 1):
+        snip = " ".join(i["snippet"].split())[:200]
+        parts.append(f"{n}. {i['title']}\n{snip}\n{i['url']}")
+    parts.append("Reply  open 1  (or 2, 3...) to read that page.")
+    return "\n\n".join(parts)
+
+
+def open_result(n, psid):
+    with RESULTS_LOCK:
+        urls = RESULTS.get(psid)
+    if not urls:
+        return "Search first, for example:  search: how does 5G work"
+    if not 1 <= n <= len(urls):
+        return f"Choose a number from 1 to {len(urls)}."
+    return page_to_text(urls[n - 1])
 
 # ---------------------------------------------------------------- gemini AI
 
@@ -495,7 +669,7 @@ def ask_ai(question, psid=None):
 # ------------------------------------------------------------------- router
 
 CANT_DO = ("I can't do advice, how-to or opinion questions on my own. "
-           "Put  gemini:  in front to ask the AI, like:  gemini: how to learn python fast")
+           "Try  search: <question>  for web results, or  gemini: <question>  to ask the AI.")
 
 
 def answer(text, psid=None):
@@ -520,6 +694,13 @@ def answer(text, psid=None):
             return "The AI isn't switched on yet."
         return ask_ai(q, psid) or ("The AI is busy or unavailable right now. "
                                    "Try again in a minute, or use wiki: <topic>.")
+
+    m = re.match(r"^(?:search|s)\s*:\s*(.+)$", text, re.I) or re.match(r"^search for (.+)$", text, re.I)
+    if m:
+        return web_search(m.group(1).strip(), psid)
+    m = re.match(r"^(?:open|read)\s+(\d)$", low)
+    if m:
+        return open_result(int(m.group(1)), psid)
 
     if low.startswith("wiki:"):
         return wiki_ask(text[5:].strip() or "wikipedia")
@@ -564,13 +745,13 @@ def answer(text, psid=None):
         topic = re.sub(r"\b(what|what's|is|the|live|give|me|show|tell)\b", " ", low)
         return ("I can't give live scores, but here are the latest related headlines:\n\n"
                 + news(" ".join(topic.split()))
-                + "\n\nFor a smarter answer, try:  gemini: " + text)
+                + "\n\nFor more, try:  search: " + text)
 
     if re.match(r"^(how (do|can|to|should)|should i|write|recommend|suggest|help me|"
                 r"translate|can you|could you)\b", low):
         return CANT_DO
 
-    return wiki_ask(text)
+    return wiki_ask(text) + "\n\n(Not what you meant? Try:  search: " + text[:60] + ")"
 
 # ------------------------------------------------------------------ handler
 
