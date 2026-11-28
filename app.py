@@ -48,8 +48,8 @@ HELP = (
     "define serendipity\n"
     "wiki: TCP congestion control\n"
     "fetch: https://example.com\n"
-    "ai: how to learn python fast\n"
-    "or just ask any question, like: who is the president of France\n\n"
+    "gemini: what is banana?\n"
+    "or just type a fact, like: tallest building in the world\n\n"
     "Long answers: reply 'more' to get the next part.\n"
     "Type 'format' to see how to ask, with examples."
 )
@@ -77,19 +77,20 @@ FORMAT = (
     "   define <word>\n"
     "   e.g. define serendipity\n\n"
     "7) Facts (Wikipedia)\n"
-    "   wiki: <topic>\n"
+    "   wiki: <topic>  or just type the topic\n"
     "   e.g. wiki: TCP congestion control\n"
+    "   e.g. tallest building in the world\n"
     "   (Bangla works too)\n\n"
     "8) Read a web page\n"
     "   fetch: <link>\n"
     "   e.g. fetch: https://example.com\n\n"
-    "9) Ask the AI (questions, advice, how-to)\n"
-    "   ai: <question>  or just type it\n"
-    "   e.g. ai: how to learn python fast\n"
-    "   e.g. who won the last world cup\n"
+    "9) Ask the AI (advice, how-to, anything)\n"
+    "   gemini: <question>\n"
+    "   e.g. gemini: what is banana?\n"
+    "   e.g. gemini: how to learn python fast\n"
     "   Type: clear   to make the AI forget the chat\n\n"
     "10) Long answer? Reply: more\n\n"
-    "Tip: weather, time, news, currency and math are instant and free. The AI is for everything else."
+    "Tip: everything above is free and instant. Use gemini: only when the others can't answer."
 )
 
 # ------------------------------------------------------------------ sending
@@ -357,7 +358,7 @@ def wiki_ask(question):
                          params={"q": question, "limit": 4}).get("pages", [])
     if not pages:
         return ("I couldn't find an answer. Try fewer words, for example "
-                "'tallest building' instead of a long sentence. Type 'help' for commands.")
+                "'tallest building' instead of a long sentence. Or ask the AI:  gemini: <question>")
     s = get_json(f"{base}/api/rest_v1/page/summary/{quote(pages[0]['key'], safe='')}")
     if s.get("type") == "disambiguation":
         titles = [p["title"] for p in pages[:4]]
@@ -493,8 +494,8 @@ def ask_ai(question, psid=None):
 
 # ------------------------------------------------------------------- router
 
-CANT_DO = ("I can't do advice, how-to or opinion questions yet. I look up facts. "
-           "Try a topic like 'photosynthesis', or type 'help'.")
+CANT_DO = ("I can't do advice, how-to or opinion questions on my own. "
+           "Put  gemini:  in front to ask the AI, like:  gemini: how to learn python fast")
 
 
 def answer(text, psid=None):
@@ -511,10 +512,10 @@ def answer(text, psid=None):
             HISTORY.pop(psid, None)
         return "Done. I forgot our chat."
 
-    if low.startswith("ai:") or low.startswith("ask:"):
+    if low.startswith(("gemini:", "ai:", "ask:")):
         q = text.split(":", 1)[1].strip()
         if not q:
-            return "Type your question after ai:  For example: ai: how to learn python fast"
+            return "Type your question after gemini:  For example: gemini: what is banana?"
         if not GEMINI_KEY:
             return "The AI isn't switched on yet."
         return ask_ai(q, psid) or ("The AI is busy or unavailable right now. "
@@ -561,17 +562,15 @@ def answer(text, psid=None):
 
     if re.search(r"\b(score|scores|live score|match result|who won|fixtures?)\b", low):
         topic = re.sub(r"\b(what|what's|is|the|live|give|me|show|tell)\b", " ", low)
-        ai = ask_ai(text, psid)
-        if ai:
-            return ai
         return ("I can't give live scores, but here are the latest related headlines:\n\n"
-                + news(" ".join(topic.split())))
+                + news(" ".join(topic.split()))
+                + "\n\nFor a smarter answer, try:  gemini: " + text)
 
     if re.match(r"^(how (do|can|to|should)|should i|write|recommend|suggest|help me|"
                 r"translate|can you|could you)\b", low):
-        return ask_ai(text, psid) or CANT_DO
+        return CANT_DO
 
-    return ask_ai(text, psid) or wiki_ask(text)
+    return wiki_ask(text)
 
 # ------------------------------------------------------------------ handler
 
