@@ -2,13 +2,14 @@
 Messenger text-browsing bot (free tools only).
 
 Needs 2 environment variables:  VERIFY_TOKEN, PAGE_TOKEN
-Optional:                       DEFAULT_CITY (default Sylhet), DEFAULT_TZ (default Asia/Dhaka),
+Optional:                       GEMINI_API_KEY (turns on the AI), GEMINI_MODEL, GEMINI_SEARCH (1/0),
+                                GEMINI_RPM, DEFAULT_CITY (default Sylhet), DEFAULT_TZ (default Asia/Dhaka),
                                 GRAPH_VERSION (default v23.0)
 
 Run with a SINGLE gunicorn worker (the default) because duplicate-message
 protection and the "more" feature keep their memory inside the process.
 """
-import os, re, ast, socket, ipaddress, threading, operator
+import os, re, ast, time, socket, ipaddress, threading, operator
 from collections import OrderedDict
 from datetime import datetime
 from urllib.parse import quote, urlparse
@@ -26,6 +27,11 @@ PAGE_TOKEN = os.environ["PAGE_TOKEN"]
 GRAPH = os.environ.get("GRAPH_VERSION", "v23.0")
 DEFAULT_CITY = os.environ.get("DEFAULT_CITY", "Sylhet")
 DEFAULT_TZ = os.environ.get("DEFAULT_TZ", "Asia/Dhaka")
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+# Model names change often. If AI stops working, set GEMINI_MODEL in Render to a current free model.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_SEARCH = os.environ.get("GEMINI_SEARCH", "1") == "1"   # let Gemini use Google Search for fresh info
+GEMINI_RPM = int(os.environ.get("GEMINI_RPM", "10"))          # stay under the free per-minute limit
 
 HEADERS = {"User-Agent": "MyWebHelperBot/2.0 (personal use)"}
 CHUNK = 1800        # Messenger limit is ~2000 characters per message
@@ -42,7 +48,8 @@ HELP = (
     "define serendipity\n"
     "wiki: TCP congestion control\n"
     "fetch: https://example.com\n"
-    "or just ask a fact, like: tallest building in the world\n\n"
+    "ai: how to learn python fast\n"
+    "or just ask any question, like: who is the president of France\n\n"
     "Long answers: reply 'more' to get the next part.\n"
     "Type 'format' to see how to ask, with examples."
 )
@@ -70,15 +77,19 @@ FORMAT = (
     "   define <word>\n"
     "   e.g. define serendipity\n\n"
     "7) Facts (Wikipedia)\n"
-    "   wiki: <topic>  or just type the topic\n"
+    "   wiki: <topic>\n"
     "   e.g. wiki: TCP congestion control\n"
-    "   e.g. tallest building in the world\n"
     "   (Bangla works too)\n\n"
     "8) Read a web page\n"
     "   fetch: <link>\n"
     "   e.g. fetch: https://example.com\n\n"
-    "9) Long answer? Reply: more\n\n"
-    "Tip: short and simple works best. Use a topic, not a long sentence."
+    "9) Ask the AI (questions, advice, how-to)\n"
+    "   ai: <question>  or just type it\n"
+    "   e.g. ai: how to learn python fast\n"
+    "   e.g. who won the last world cup\n"
+    "   Type: clear   to make the AI forget the chat\n\n"
+    "10) Long answer? Reply: more\n\n"
+    "Tip: weather, time, news, currency and math are instant and free. The AI is for everything else."
 )
 
 # ------------------------------------------------------------------ sending
@@ -401,13 +412,92 @@ def page_to_text(url):
                 "JavaScript. Try another site.")
     return f"{title}\n\n{body}"
 
+# ---------------------------------------------------------------- gemini AI
+
+HISTORY = {}                  # psid -> last few messages, so follow-up questions work
+HIST_LOCK = threading.Lock()
+CALLS = []                    # timestamps of recent Gemini calls
+CALLS_LOCK = threading.Lock()
+
+
+def gemini_slot():
+    """True if we are still under our own per-minute limit."""
+    now = time.time()
+    with CALLS_LOCK:
+        while CALLS and now - CALLS[0] > 60:
+            CALLS.pop(0)
+        if len(CALLS) >= GEMINI_RPM:
+            return False
+        CALLS.append(now)
+        return True
+
+
+def plain(t):
+    """Messenger shows plain text only, so remove markdown symbols."""
+    t = re.sub(r"\*\*(.+?)\*\*", r"\1", t, flags=re.S)
+    t = re.sub(r"(?m)^#{1,6}\s*", "", t)
+    t = re.sub(r"(?m)^\s*[\*\-]\s+", "- ", t)
+    t = re.sub(r"(?<!\w)\*(\S[^*\n]*?\S)\*(?!\w)", r"\1", t)
+    return t.replace("`", "").strip()
+
+
+def _gemini_call(contents, system, use_search):
+    body = {
+        "system_instruction": {"parts": [{"text": system}]},
+        "contents": contents,
+        "generationConfig": {"maxOutputTokens": 1500, "temperature": 0.4},
+    }
+    if use_search:
+        body["tools"] = [{"google_search": {}}]
+    return requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+        headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+        json=body, timeout=40)
+
+
+def ask_ai(question, psid=None):
+    """Returns the AI's answer, or None if the AI is off, busy or failed."""
+    if not GEMINI_KEY or not gemini_slot():
+        return None
+    today = datetime.now(ZoneInfo(DEFAULT_TZ)).strftime("%A %d %B %Y")
+    system = (
+        "You are a helpful assistant chatting over Facebook Messenger with a user in Bangladesh. "
+        f"Today is {today}. Reply in plain text only: no markdown, no tables, no asterisks. "
+        "Keep answers short (under about 150 words) unless the user asks for detail. "
+        "Reply in the same language the user writes in (Bangla or English). "
+        "If you are not sure about something, say so instead of guessing.")
+    with HIST_LOCK:
+        hist = list(HISTORY.get(psid, []))
+    contents = hist + [{"role": "user", "parts": [{"text": question}]}]
+    try:
+        r = _gemini_call(contents, system, GEMINI_SEARCH)
+        if r.status_code != 200 and GEMINI_SEARCH:
+            r = _gemini_call(contents, system, False)      # retry without Google Search
+        if r.status_code != 200:
+            print("Gemini error:", r.status_code, r.text[:300], flush=True)
+            return None
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        text = plain("".join(p.get("text", "") for p in parts if not p.get("thought")))
+    except Exception as e:
+        print("Gemini exception:", repr(e), flush=True)
+        return None
+    if not text:
+        return None
+    with HIST_LOCK:
+        if len(HISTORY) > 200:
+            HISTORY.pop(next(iter(HISTORY)))
+        h = hist + [{"role": "user", "parts": [{"text": question}]},
+                    {"role": "model", "parts": [{"text": text[:1500]}]}]
+        HISTORY[psid] = h[-6:]
+    return text
+
 # ------------------------------------------------------------------- router
 
 CANT_DO = ("I can't do advice, how-to or opinion questions yet. I look up facts. "
            "Try a topic like 'photosynthesis', or type 'help'.")
 
 
-def answer(text):
+def answer(text, psid=None):
     low = text.lower().strip().rstrip("?!. ")
 
     if low in ("help", "hi", "hello", "hey", "start", "menu", "/help", "commands"):
@@ -415,6 +505,20 @@ def answer(text):
 
     if low in ("format", "formats", "/format", "example", "examples", "usage", "how to use"):
         return FORMAT
+
+    if low in ("clear", "reset", "new chat", "forget"):
+        with HIST_LOCK:
+            HISTORY.pop(psid, None)
+        return "Done. I forgot our chat."
+
+    if low.startswith("ai:") or low.startswith("ask:"):
+        q = text.split(":", 1)[1].strip()
+        if not q:
+            return "Type your question after ai:  For example: ai: how to learn python fast"
+        if not GEMINI_KEY:
+            return "The AI isn't switched on yet."
+        return ask_ai(q, psid) or ("The AI is busy or unavailable right now. "
+                                   "Try again in a minute, or use wiki: <topic>.")
 
     if low.startswith("wiki:"):
         return wiki_ask(text[5:].strip() or "wikipedia")
@@ -457,14 +561,17 @@ def answer(text):
 
     if re.search(r"\b(score|scores|live score|match result|who won|fixtures?)\b", low):
         topic = re.sub(r"\b(what|what's|is|the|live|give|me|show|tell)\b", " ", low)
+        ai = ask_ai(text, psid)
+        if ai:
+            return ai
         return ("I can't give live scores, but here are the latest related headlines:\n\n"
                 + news(" ".join(topic.split())))
 
     if re.match(r"^(how (do|can|to|should)|should i|write|recommend|suggest|help me|"
                 r"translate|can you|could you)\b", low):
-        return CANT_DO
+        return ask_ai(text, psid) or CANT_DO
 
-    return wiki_ask(text)
+    return ask_ai(text, psid) or wiki_ask(text)
 
 # ------------------------------------------------------------------ handler
 
@@ -475,7 +582,7 @@ def handle(psid, text):
             send_more(psid)
             return
         typing(psid)
-        send_long(psid, answer(text))
+        send_long(psid, answer(text, psid))
     except requests.Timeout:
         send_long(psid, "That took too long. Please try again.")
     except Exception as e:
